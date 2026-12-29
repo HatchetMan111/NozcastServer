@@ -34,7 +34,7 @@ Installer für [Antemeri/nozcast](https://github.com/Antemeri/nozcast) als unpri
 - [Ressourcen](#ressourcen)
 - [Optionen](#optionen)
 - [Wie der Installer arbeitet](#wie-der-installer-arbeitet)
-- [Erste Schritte nach der Installation](#erste-schritte-nach-der-installation)
+- [Produktiv nutzen – Schritt für Schritt](#produktiv-nutzen--schritt-für-schritt)
 - [Konfiguration](#konfiguration)
 - [Update, Status, Deinstallieren](#update-status-deinstallieren)
 - [Speicherplatz & Backups](#speicherplatz--backups)
@@ -166,19 +166,207 @@ Alle Optionen kommen **hinter das schließende Anführungszeichen** des One-Line
 
 ---
 
-## Erste Schritte nach der Installation
+## Produktiv nutzen – Schritt für Schritt
 
-1. `http://<CT-IP>:8080` öffnen und mit dem in der Zusammenfassung gezeigten Admin-Konto anmelden.
-2. Passwort ändern: **Réglages → Change password** (bzw. Settings → Account).
-3. Podcasts hinzufügen: **Add** (RSS-URL, Apple-Podcasts-Link, Website oder OPML-Import) oder über **Explore/Search**. Nach dem Abonnieren: „Only new episodes will be downloaded" – alte Episoden lädst du per „Download all" bzw. einzeln herunter; Streamen geht auch ohne Download.
-4. Weitere Personen: **Utilisateurs → Users** (nur als Admin).
-5. API-Token für die Android-App: **Réglages → API tokens** (QR-Code).
+Diese Anleitung führt von der frisch installierten Instanz bis zum Alltag: Zugriffsweg, Konten, Podcast-Abos, Handy, Backups und Updates. Die Web-UI ist englisch/französisch (englischer Fallback) – die Menünamen unten sind die englischen Labels.
+
+### 1. Zugriffsweg festlegen: LAN oder HTTPS-Domain
+
+| Variante | Wann sinnvoll | URL |
+|---|---|---|
+| **A: LAN/VPN (Standard)** | Zugriff nur zu Hause oder im VPN | `http://<CT-IP>:8080` |
+| **B: HTTPS-Domain + Reverse-Proxy** | Handy/Android-App von unterwegs, sauberer Secure Context | `https://nozcast.example.com` |
+
+**Variante A – LAN/VPN:**
+- Einfach die URL aus der Installer-Zusammenfassung öffnen (`http://<CT-IP>:8080`).
+- **DHCP:** Im Router eine DHCP-Reservierung für die MAC des CTs setzen (oder gleich mit `--ip 192.168.1.50/24 --gateway 192.168.1.1` statisch installieren), sonst ändert sich `NOZCAST_PUBLIC_URL` nach einem Lease-Wechsel.
+- Port 8080 **nicht** ins Internet weiterleiten – nur LAN/VPN. Für unterwegs: WireGuard/Tailscale oder Variante B.
+
+**Variante B – HTTPS-Domain + Reverse-Proxy (empfohlen für Handy/App):**
+1. **DNS:** `nozcast.example.com` auf die öffentliche IP bzw. den Proxy zeigen lassen (intern auch per Split-DNS oder Tailscale möglich).
+2. **Reverse-Proxy** einrichten, der auf `http://<CT-IP>:8080` weiterleitet. Er muss `X-Forwarded-For` und `X-Forwarded-Proto` durchreichen; Kompression macht Nozcast selbst, WebSockets sind nicht nötig.
+
+   **Caddy** (auf dem Proxmox-Host oder eigenem LXC; holt TLS automatisch):
+   ```caddyfile
+   nozcast.example.com {
+       reverse_proxy 10.120.1.77:8080
+   }
+   ```
+
+   **nginx** (TLS-Zertifikat z. B. per certbot):
+   ```nginx
+   server {
+       listen 443 ssl http2;
+       server_name nozcast.example.com;
+       ssl_certificate     /etc/letsencrypt/live/nozcast.example.com/fullchain.pem;
+       ssl_certificate_key /etc/letsencrypt/live/nozcast.example.com/privkey.pem;
+       client_max_body_size 25m;   # Cover-Uploads
+
+       location / {
+           proxy_pass http://10.120.1.77:8080;
+           proxy_set_header Host $host;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+       }
+   }
+   ```
+   **Wichtig:** `/api/` und `/rss/` **nicht** mit einer zusätzlichen Proxy-Authentifizierung (Basic Auth o. Ä.) schützen – sonst kommen Android-App und Podcast-Apps nicht durch. Nozcast schützt alles selbst (außer `/healthz` und Login-Seite).
+
+3. **Im CT die öffentliche Adresse + Proxy eintragen:**
+   ```bash
+   pct exec <CTID> -- sed -i 's|^NOZCAST_PUBLIC_URL=.*|NOZCAST_PUBLIC_URL=https://nozcast.example.com|' /etc/nozcast/nozcast.env
+   pct exec <CTID> -- sh -c 'grep -q "^NOZCAST_TRUSTED_PROXIES=" /etc/nozcast/nozcast.env || echo "NOZCAST_TRUSTED_PROXIES=10.120.1.11" >> /etc/nozcast/nozcast.env'
+   pct exec <CTID> -- chown nozcast:nozcast /etc/nozcast/nozcast.env
+   pct exec <CTID> -- systemctl restart nozcast
+   ```
+   `NOZCAST_TRUSTED_PROXIES` ist die **IP des Proxys aus Sicht des CTs** (Caddy auf dem PVE-Host → dessen IP, z. B. `10.120.1.11`; eigener Proxy-LXC → dessen IP; Proxy im selben CT → `127.0.0.1`; Docker-Bridge → `172.16.0.0/12`). Ohne diesen Wert ignoriert Nozcast `X-Forwarded-For` (Schutz gegen Spoofing) und alle Besucher hinter dem Proxy teilen sich die Login-Rate-Limit-IP.
+
+4. **Test:** `https://nozcast.example.com` öffnen und anmelden; `https://nozcast.example.com/healthz` muss `{"status":"ok","version":"…"}` liefern.
+
+> `NOZCAST_PUBLIC_URL` steckt in lokalen RSS-Feeds und Links. Nach jeder Änderung von Domain oder IP anpassen, `chown nozcast:nozcast` sicherstellen und `systemctl restart nozcast`.
+
+### 2. Ersten Login erledigen (einmalig)
+
+1. URL öffnen → Anmeldung mit `admin` und dem Passwort aus der Installer-Zusammenfassung.
+2. **Sofort Passwort ändern:** **Settings → Password → Change the password** (mindestens 10 Zeichen).
+3. **Achtung:** Eine Passwortänderung meldet alle Geräte und **alle API-Tokens** ab. Deshalb zuerst das Passwort ändern, danach erst die Tokens für Android/Apps erzeugen.
+4. Container-Root-Passwort (falls nicht selbst gesetzt) steht einmal in der Summary bzw. im Log `/root/nozcast-install-*.log` auf dem Proxmox-Host; ändern mit `pct exec <CTID> -- passwd`.
 
 Admin-Passwort vergessen / neues Admin-Passwort erzeugen:
 
 ```bash
 pct exec <CTID> -- runuser -u nozcast -- sh -c 'set -a; . /etc/nozcast/nozcast.env; set +a; exec /usr/local/bin/nozcast password'
 ```
+
+### 3. Weitere Personen (Familie/Team)
+
+- Als Admin: **Settings → Several accounts → Accounts** → Konto anlegen (Admin oder Member).
+- **Member** kann hören, hat eigene Wiedergabeposition, Queue, Favoriten, Ordner, Playlists, Statistiken und Sprachwahl; Bibliothek, Downloads und Konten bleiben dem Admin vorbehalten.
+- Jedes Konto wählt unter **Settings → Language** die Sprache (Automatic/English/Français; alle anderen Browsersprachen → English).
+- Admin kann in **Accounts** jedes Passwort zurücksetzen; der letzte aktive Admin kann nicht deaktiviert werden.
+
+### 4. Podcasts abonnieren
+
+- **Search** (`/chercher`): nach Namen suchen (fragt Apple Podcasts, fyyd, optional Podcast Index).
+- **Explore** (`/explorer`): Apple-Charts der Länder aus `NOZCAST_EXPLORE_COUNTRIES` (Default `de`; z. B. `de,at,ch`), Kategorien + Episoden-Charts. Klick öffnet eine **Vorschau** (Server liest den Feed, lädt nichts herunter); „Subscribe" übernimmt in die Bibliothek.
+- **Add** (`/podcasts/ajouter`): RSS-Feed, Apple-Podcasts-Seite oder Website-Adresse einfügen → **Check the podcast** → Bestätigungsseite (Cover, Titel, Autor, Episodenzahl) → **Yes, subscribe**. Alternativ OPML-Datei importieren (Audiobookshelf und die meisten Podcast-Apps exportieren OPML): die Podcasts landen zuerst **ohne Abo** in der Liste, du abonnierst die gewünschten einzeln.
+- **Abonnieren lädt keine alten Episoden** („Only new episodes will be downloaded"). Alte Folgen holst du auf der Podcast-Seite mit **Download all** oder einzeln auf der Episoden-Seite mit **Download this episode**; ohne Download wird gestreamt.
+- **Voraussetzung für Episoden:** Der Feed muss Audio-Enclosures enthalten (`<enclosure type="audio/…">`). Reine Artikel-Feeds ohne Audio (z. B. manche Nachrichten-Feeds) zeigen 0 Episoden.
+
+### 5. Downloads steuern & Platz sparen
+
+Pro Podcast → **Settings**:
+
+- **Downloading and checking the feed**
+  - **Automatic download:** neue Folgen werden beim Erscheinen geladen (höchstens „New episodes downloaded per check", Standard 3; ältere holst du selbst).
+  - **Manual download:** du wählst Episoden aus, der Rest wird gestreamt.
+  - **Streaming only:** nichts wird gespeichert, alles nur durchgereicht.
+  - **Check the feed:** Prüfintervall (Server default / 30 min … 24 h).
+- **Copies kept:** „Keep the N most recent" (3/5/10/20/50). Greift **nur** im Automatic-Modus **und** nur wenn `NOZCAST_AUTO_DELETE=true` in `/etc/nozcast/nozcast.env` steht (Default `false` = es wird nie etwas gelöscht). Gelöscht werden nur ältere Audiodateien (Episoden bleiben gelistet); nie Episoden in Queue/Playlist/in Arbeit, nie jünger als 7 Tage; optional „Only delete episodes that were already played". Vorher Backup machen – jede Löschung steht im System-Log.
+- **Groups:** für Podcasts mit mehreren Formaten – „Analyze the titles" schlägt Gruppen anhand der Titel vor, jede Gruppe kann einen eigenen Modus haben (z. B. nur Hauptsendung automatisch laden).
+- **RSS feed for another app:** lokaler Feed-Adresse für andere Podcast-Apps (siehe Abschnitt 7).
+
+**Downloads** (`/telechargements`): laufende, wartende und fehlgeschlagene Downloads, **Try all again**, Übersicht pro Podcast.
+**System** (`/systeme`): Server-Health, freier Speicher, letztes Backup, **Back up database now**, **Check file integrity**, Aktivitätslog.
+
+Optional in `/etc/nozcast/nozcast.env` (danach `systemctl restart nozcast`):
+
+- `NOZCAST_NOTIFY_URL=https://ntfy.example.com/<geheimer-topic>` + `NOZCAST_FEED_ALERT_DAYS=3`: schickt bei tagelangem Feed-Ausfall einen Text per POST (ntfy-Format; URL ist geheim behandeln).
+- `NOZCAST_PODCASTINDEX_KEY` / `NOZCAST_PODCASTINDEX_SECRET`: Podcast Index als dritte Suche (kostenloser Key auf podcastindex.org).
+- `NOZCAST_AUTO_DELETE=true`: erlaubt die „Copies kept"-Regel (siehe oben).
+
+### 6. Hören im Browser
+
+- **Home:** Weiterschauen/-hören, neue Folgen („Downloaded" oder „All my subscriptions" umschaltbar), Inbox.
+- **Player** (unten): Play/Pause, Springen, Sleep-Timer, Queue; Geschwindigkeit + Intro/Outro-Skip pro Podcast; Kapitel, Transkripte und klickbare Timestamps in der Beschreibung; Lesezeichen über das „…"-Menü.
+- **Episoden-Seite:** Streamen, Download, als gehört markieren, ältere als gehört markieren, ignorieren, zu Playlist hinzufügen.
+- **Queue/Playlists:** per Drag & Drop (oder Pfeiltasten) sortieren; „Empty the queue" fragt nach.
+- **History, Bookmarks, Statistik:** `/historique`, `/signets`, `/statistiques`.
+- **Suche:** `/chercher` durchsucht Titel, Beschreibungen und Transkripte (SQLite FTS5).
+
+### 7. Handy: Android-App & andere Podcast-Apps
+
+**Android-App (empfohlen):**
+
+1. APK von <https://github.com/Antemeri/nozcast/releases> laden (Tags `android-v*`, z. B. `nozcast-android-0.7.1.apk`; Obtainium-fähig) und installieren.
+2. Web-UI → **Settings → API tokens** → Gerätename eingeben → **Create a token** → **QR-Code** in der App scannen (füllt Server-Adresse und Token automatisch) oder Adresse + Token manuell eintragen.
+   - Server-Adresse: `http://<CT-IP>:8080` (LAN/VPN) oder `https://nozcast.example.com`. Für Android von unterwegs ohne VPN ist die HTTPS-Domain (Variante B) nötig – Android blockt Klartext-HTTP standardmäßig.
+   - Jeder Token identifiziert das Konto; **Revoke** sperrt ihn sofort. Nach Passwortwechsel sind alle Tokens ungültig → neu erzeugen.
+3. App-Funktionen: Benachrichtigungen neuer Folgen (eigenes Intervall, Ruhezeiten), Widgets, Quick-Settings-Kachel, Android Auto + Sprachsteuerung, Offline-Episoden auf dem Handy, Kapitel, Lesezeichen mit Markdown-Export.
+
+**Andere Podcast-Apps (lokale RSS-Feeds):**
+
+- Jeder Podcast hat einen geheimen lokalen Feed: Podcast-Seite → **Settings → RSS feed for another app** („Address of the local feed") oder per CLI (siehe unten).
+- Diese Adresse in der Podcast-App abonnieren → sie sieht die auf dem Server geladenen Episoden. Voraussetzung: `NOZCAST_PUBLIC_URL` ist von der App erreichbar (LAN-IP oder HTTPS-Domain); hinter dem Proxy muss `/rss/` durchgelassen werden.
+
+CLI-Beispiele (im CT als User `nozcast`):
+
+```bash
+# Podcasts + IDs auflisten
+pct exec <CTID> -- runuser -u nozcast -- sh -c 'set -a; . /etc/nozcast/nozcast.env; set +a; exec /usr/local/bin/nozcast podcasts'
+# lokale Feed-Adresse eines Podcasts
+pct exec <CTID> -- runuser -u nozcast -- sh -c 'set -a; . /etc/nozcast/nozcast.env; set +a; exec /usr/local/bin/nozcast feed <ID>'
+# alle Feeds sofort prüfen
+pct exec <CTID> -- runuser -u nozcast -- sh -c 'set -a; . /etc/nozcast/nozcast.env; set +a; exec /usr/local/bin/nozcast refresh'
+```
+
+### 8. Betrieb: Backups, Updates, Disk, Monitoring
+
+**Backups**
+- Empfohlen: **Proxmox-Backup-Job** (täglich/wöchentlich) für den CT (`vzdump <CTID>`) – sichert DB, Downloads, Config. Vor jedem Update einmal laufen lassen und **einmal einen Restore testen**.
+- Zusätzlich: Nozcast legt täglich DB-Backups in `/var/lib/nozcast/data/backups/` ab (`NOZCAST_BACKUP_KEEP=7`), manuell im System-Tab „Back up database now".
+- Downloads sind normale Dateien unter `/var/lib/nozcast/downloads/<podcast>/<jahr>/` → separat per rsync/Dateimanager sicherbar.
+
+**Update**
+
+```bash
+bash -c "$(wget --no-cache --no-cookies --header="Cache-Control: no-cache" -qLO - https://raw.githubusercontent.com/HatchetMan111/NozcastServer/main/install/nozcast.sh)" -- --update
+bash -c "$(wget --no-cache --no-cookies --header="Cache-Control: no-cache" -qLO - https://raw.githubusercontent.com/HatchetMan111/NozcastServer/main/install/nozcast.sh)" -- --status
+```
+
+- Baut das neueste `server-v*`-Release (oder pinnen mit `--version X.Y.Z`), tauscht das Binary und startet `nozcast` neu; Env-Datei, Admin-Konto, DB und Downloads bleiben erhalten (Hash-geprüft).
+- **Vorher Backup**, denn DB-Migrationen laufen beim Start und sind nicht rückgängig zu machen (Changelog lesen). Der Build im CT dauert ~2–3 min.
+
+**Disk vergrößern**
+
+```bash
+pct resize <CTID> rootfs +50G
+```
+
+- Danach ggf. im CT `resize2fs` auf der Root-Partition (bei `local`-Storage erledigt Proxmox das für die `vm-<id>-disk-0.raw`).
+- Downloads pausieren automatisch, wenn weniger als `NOZCAST_MIN_FREE_GB` (Installer-Default 2) frei sind. Wert in `/etc/nozcast/nozcast.env` anpassen, danach `systemctl restart nozcast`.
+- Weitere Stellschrauben: `NOZCAST_REFRESH_INTERVAL` (min. 5 min), `NOZCAST_BACKUP_KEEP`, `NOZCAST_LOG_LEVEL`.
+
+**Monitoring**
+
+- `--status` über den One-Liner oder `GET http://<CT-IP>:8080/healthz`
+- `pct exec <CTID> -- systemctl status nozcast` · `pct exec <CTID> -- journalctl -u nozcast -f`
+- Admin-UI: **System**-Seite (Health, Speicher, Backups, Download-Fehler, fehlgeschlagene Feeds, Aktivitätslog).
+
+### 9. Fehlerbehebung – häufige Fälle
+
+| Symptom | Ursache / Lösung |
+|---|---|
+| Downloads starten nicht / pausiert | Zu wenig frei: `NOZCAST_MIN_FREE_GB` (Default 2) – Disk vergrößern oder Wert senken; Downloads-Seite prüfen, „Try all again". |
+| Podcast zeigt 0 Episoden | Feed ohne Audio-Enclosures (z. B. reine Artikel-Feeds). Nozcast braucht `<enclosure type="audio/…">`. |
+| Android-App: 401 / Verbindung schlägt fehl | Token veraltet (nach Passwortwechsel) → neuen Token/QR erzeugen; Adresse muss vom Handy erreichbar sein (`NOZCAST_PUBLIC_URL`); für unterwegs HTTPS-Proxy. |
+| Alle Login-Versuche teilen ein Rate-Limit hinter dem Proxy | `NOZCAST_TRUSTED_PROXIES=<Proxy-IP/CIDR>` setzen und neu starten. |
+| Lokaler RSS-Feed in Podcast-App leer | `NOZCAST_PUBLIC_URL` muss die Adresse sein, die die App nutzt; `/rss/` im Proxy durchlassen (keine Extra-Auth). |
+| Stream/Download 502 | Podcast-Host liefert die Datei nicht mehr (entfernt/abgelaufen) – später erneut versuchen; bereits geladene Kopien bleiben nutzbar. |
+| Nach DHCP-IP-Wechsel: Links/Feeds kaputt | Neue IP in `NOZCAST_PUBLIC_URL` eintragen, `chown nozcast:nozcast`, `systemctl restart nozcast`; besser feste IP/DHCP-Reservierung. |
+| Admin-Passwort vergessen | Anderer Admin setzt es in **Accounts** zurück oder CLI: `nozcast password` (Abschnitt 2). |
+| Update fehlgeschlagen | Backup zurückspielen bzw. mit `--version <alte Version>` neu bauen; vollständige Diagnose steht in der Fehlerausgabe (`/tmp/nozcast-install.log`). |
+
+### 10. Sicherheits-Checkliste vor dem Produktivstart
+
+- [ ] Admin-Passwort geändert (direkt nach dem ersten Login)
+- [ ] API-Tokens erst **nach** dem Passwortwechsel erzeugt
+- [ ] `NOZCAST_PUBLIC_URL` korrekt (LAN-IP oder HTTPS-Domain)
+- [ ] Bei Reverse-Proxy: `NOZCAST_TRUSTED_PROXIES` gesetzt, `/api/` + `/rss/` durchgelassen
+- [ ] Port 8080 nicht direkt ins Internet (nur HTTPS-Proxy oder VPN)
+- [ ] Proxmox-Backup-Job aktiv und einmal Restore getestet
+- [ ] `NOZCAST_AUTO_DELETE` bewusst gesetzt (`false` = nichts wird gelöscht)
+- [ ] Container-Root-Passwort geändert, falls generiert
 
 ---
 
